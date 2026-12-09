@@ -275,7 +275,12 @@ fn clamp_cost(v: f64, cap: f64) -> f64 {
 /// Here a boolean set to `no` switches the behaviour off, so a deployment
 /// can choose to stay reachable from pre-1.6 nodes.
 pub fn apply_config_section(section: &crate::config::ConfigSection) {
-    update_settings(|s| {
+    update_settings(|s| read_config_section(s, section));
+}
+
+/// The settings a `[stamps]` section makes of `s` (see `apply_config_section`).
+pub fn read_config_section(s: &mut StampSettings, section: &crate::config::ConfigSection) {
+    {
         if let Some(v) = section.get_bool("enforce_stamps") {
             s.stamps_enforced = v;
             s.lr_stamps_enforced = v;
@@ -293,7 +298,7 @@ pub fn apply_config_section(section: &crate::config::ConfigSection) {
         if let Some(v) = section.get_float("lr_stamp_timeout") { s.link_stamp_timeout = v.max(0.020); }
         if let Some(v) = section.get_float("pr_stamp_timeout") { s.pr_stamp_timeout = v.max(0.020); }
         if let Some(v) = section.get_int("max_workers") { s.max_workers = Some(v.max(1) as usize); }
-    });
+    }
 }
 
 // ── Fixed point (Stamps.py "Fixed-point Helpers") ────────────────────────────
@@ -795,6 +800,12 @@ pub fn remember_link_cost(destination_hash: &[u8], cost: f64) {
     ANNOUNCED_LINK_COSTS.lock().unwrap().insert(destination_hash.to_vec(), cost);
 }
 
+/// Forget a destination's announced link cost (its latest announce carried
+/// no valid stamp).
+pub fn forget_link_cost(destination_hash: &[u8]) {
+    ANNOUNCED_LINK_COSTS.lock().unwrap().remove(destination_hash);
+}
+
 /// `Identity.recall_link_cost`. Only costs heard since start are known; the
 /// reference also keeps them in its known destinations store.
 pub fn recall_link_cost(destination_hash: &[u8]) -> Option<f64> {
@@ -836,10 +847,16 @@ pub fn link_request_stamp_valid(destination_hash: &[u8], peer_pub_bytes: &[u8], 
     stamp_valid(peer_pub_bytes, required, &[destination_hash, peer_sig_pub_bytes].concat())
 }
 
-/// `Destination.target_value`: never below `DESTINATION_VALUE`.
+/// `Destination.target_value`: `DESTINATION_VALUE`, capped (the reference
+/// lets an application raise it per destination, never lower).
 pub fn destination_target_value() -> f64 {
-    let s = settings();
-    s.destination_value.max(s.destination_value).min(STAMP_COST_CAP as f64)
+    settings().destination_value.min(STAMP_COST_CAP as f64).max(0.0)
+}
+
+/// Whether mining our destination stamp is worth a background job: a value
+/// at or above the reference's pooling threshold (14).
+pub fn destination_stamp_is_slow() -> bool {
+    cost_to_fp(destination_target_value()) >= POOLING_THRESHOLD_COST_FP
 }
 
 // Persistence, as Stamps.py: <storage>/stamps/<hexhash>.dstamp, a msgpack map
@@ -952,6 +969,20 @@ mod tests {
         assert_eq!((s.destination_cost, s.destination_value), (23.5, 25.0));
         assert_eq!((s.pr_cost, s.pr_value, s.lr_cost), (15.8, 15.8, 12.5));
         assert_eq!((s.link_stamp_timeout, s.pr_stamp_timeout), (15.0, 15.0));
+    }
+
+    #[test]
+    fn a_stamps_section_is_read_as_the_reference_reads_it() {
+        let cfg = crate::config::Config::from_str(
+            "[stamps]\n  enforce_stamps = no\n  pr_value = 16.25\n  lr_cost = 55\n  destination_cost = -1\n  pr_stamp_timeout = 0\n  max_workers = 2\n");
+        let mut s = StampSettings::reference();
+        read_config_section(&mut s, cfg.get_section("stamps").expect("section"));
+        assert!(!s.stamps_enforced && !s.lr_stamps_enforced);
+        assert_eq!(s.pr_value, 16.25);
+        assert_eq!(s.lr_cost, LINK_COST_CAP);
+        assert_eq!(s.destination_cost, 0.0);
+        assert_eq!(s.pr_stamp_timeout, 0.020);
+        assert_eq!(s.max_workers, Some(2));
     }
 
     #[test]
@@ -1079,4 +1110,14 @@ mod tests {
         *flagged.last_mut().unwrap() |= 0x80;
         assert_eq!(check_announce_stamp(&dh, &pk, &nh, &flagged, 10.0), AnnounceStamp::Unstamped);
     }
+}
+
+/// Test helper: the announce extension of a destination, its stamp mined at
+/// the configured destination value, for tests that assemble announces by
+/// hand.
+#[cfg(test)]
+pub(crate) fn test_announce_ext(destination_hash: &[u8], public_key: &[u8], name_hash: &[u8]) -> Vec<u8> {
+    let material = destination_stamp_material(destination_hash, public_key, name_hash);
+    let (stamp, _) = generate_stamp(&material, settings().destination_value, STAMPLENGTH, None).expect("test stamp");
+    announce_ext_payload(&stamp, settings().lr_cost, 0)
 }

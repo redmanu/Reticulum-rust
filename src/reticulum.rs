@@ -984,6 +984,11 @@ impl Reticulum {
             );
         }
 
+        // RNS 1.6 [stamps]: network stamp generation and enforcement.
+        if let Some(stamps) = self.config.get_section("stamps") {
+            crate::stamps::apply_config_section(stamps);
+        }
+
         if let Some(reticulum) = self.config.get_section("reticulum") {
             if let Some(share) = reticulum.get_bool("share_instance") {
                 self.share_instance = share;

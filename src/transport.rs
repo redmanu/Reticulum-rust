@@ -1331,7 +1331,65 @@ impl Transport {
         Some(packet.data[start..end].to_vec())
     }
 
+    /// The announce's app data as the application sees it: RNS 1.6.2
+    /// Identity.validate_announce takes the 18-byte stamp extension off the
+    /// end once its stamp has validated (and hands it on whole otherwise).
     fn extract_announce_app_data(packet: &Packet) -> Option<Vec<u8>> {
+        let raw = Self::extract_announce_app_data_raw(packet)?;
+        match Self::check_announce_stamp(packet) {
+            Some(crate::stamps::AnnounceStamp::Valid { app_data_len, .. }) => {
+                if app_data_len == 0 { None } else { Some(raw[..app_data_len].to_vec()) }
+            }
+            _ => Some(raw),
+        }
+    }
+
+    /// The stamp check of RNS 1.6.2 Identity.validate_announce against
+    /// destination_cost; None while stamps are disabled or for a packet too
+    /// short to be an announce.
+    fn check_announce_stamp(packet: &Packet) -> Option<crate::stamps::AnnounceStamp> {
+        let settings = crate::stamps::settings();
+        if !settings.stamps_enabled { return None; }
+        let destination_hash = packet.destination_hash.as_ref()?;
+        let pubkey_len = crate::identity::KEYSIZE / 8;
+        let name_hash_len = crate::identity::NAME_HASH_LENGTH / 8;
+        if packet.data.len() < pubkey_len + name_hash_len { return None; }
+        let app_data = Self::extract_announce_app_data_raw(packet).unwrap_or_default();
+        Some(crate::stamps::check_announce_stamp(
+            destination_hash,
+            &packet.data[..pubkey_len],
+            &packet.data[pubkey_len..pubkey_len + name_hash_len],
+            &app_data,
+            settings.destination_cost,
+        ))
+    }
+
+    /// Whether an announce passes the stamp requirement: RNS 1.6.2 drops an
+    /// announce without a stamp worth destination_cost while stamps are
+    /// enforced. Remembers the link cost a validly stamped announce carries
+    /// (`known_destinations[7]`), and forgets it for one accepted without.
+    fn announce_stamp_acceptable(packet: &Packet) -> bool {
+        let Some(check) = Self::check_announce_stamp(packet) else { return true };
+        let Some(destination_hash) = packet.destination_hash.as_ref() else { return false };
+        match check {
+            crate::stamps::AnnounceStamp::Valid { link_cost, .. } => {
+                crate::stamps::remember_link_cost(destination_hash, link_cost);
+                true
+            }
+            other => {
+                crate::log(&format!("Announce for {} without a sufficient stamp: {:?}", crate::hexrep(destination_hash, true), other),
+                    LOG_EXTREME, false, false);
+                if crate::stamps::settings().stamps_enforced {
+                    false
+                } else {
+                    crate::stamps::forget_link_cost(destination_hash);
+                    true
+                }
+            }
+        }
+    }
+
+    fn extract_announce_app_data_raw(packet: &Packet) -> Option<Vec<u8>> {
         let pubkey_len = crate::identity::KEYSIZE / 8;
         let name_hash_len = crate::identity::NAME_HASH_LENGTH / 8;
         let random_hash_len = 10usize;
@@ -6036,12 +6094,16 @@ impl Transport {
                     true
                 } else {
                     let pub_key = packet.data[..(crate::identity::KEYSIZE / 8)].to_vec();
-                    Identity::validate_announce(
-                        &packet.data,
-                        packet.destination_hash.as_ref().map(|v| v.as_slice()),
-                        Some(&pub_key),
-                        packet.context_flag,
-                    )
+                    // RNS 1.6.2 checks the stamp first and drops an announce
+                    // without a sufficient one before its signature is
+                    // verified. Only announces passing both are cached.
+                    Self::announce_stamp_acceptable(&packet)
+                        && Identity::validate_announce(
+                            &packet.data,
+                            packet.destination_hash.as_ref().map(|v| v.as_slice()),
+                            Some(&pub_key),
+                            packet.context_flag,
+                        )
                 };
 
                 if !valid {
@@ -8742,6 +8804,8 @@ pub(crate) mod tests {
         signed_data.extend_from_slice(&destination.name_hash);
         signed_data.extend_from_slice(&random_hash);
         signed_data.extend_from_slice(&ratchet_pub);
+        let stamp_ext = crate::stamps::test_announce_ext(&destination.hash, &public_key, &destination.name_hash);
+        signed_data.extend_from_slice(&stamp_ext);
         let signature = identity.sign(&signed_data);
 
         let mut announce_data = Vec::new();
@@ -8750,6 +8814,7 @@ pub(crate) mod tests {
         announce_data.extend_from_slice(&random_hash);
         announce_data.extend_from_slice(&ratchet_pub);
         announce_data.extend_from_slice(&signature);
+        announce_data.extend_from_slice(&stamp_ext);
 
         let mut announce_packet = Packet::new(
             Some(destination.clone()),
@@ -12008,6 +12073,8 @@ pub(crate) mod tests {
         signed_data.extend_from_slice(&destination.name_hash);
         signed_data.extend_from_slice(&random_hash);
         signed_data.extend_from_slice(&ratchet_pub);
+        let stamp_ext = crate::stamps::test_announce_ext(&destination.hash, &public_key, &destination.name_hash);
+        signed_data.extend_from_slice(&stamp_ext);
         let signature = identity.sign(&signed_data);
 
         let mut announce_data = Vec::new();
@@ -12016,6 +12083,7 @@ pub(crate) mod tests {
         announce_data.extend_from_slice(&random_hash);
         announce_data.extend_from_slice(&ratchet_pub);
         announce_data.extend_from_slice(&signature);
+        announce_data.extend_from_slice(&stamp_ext);
 
         let mut announce_packet = Packet::new(
             Some(destination.clone()),
@@ -12638,6 +12706,8 @@ pub(crate) mod tests {
         signed_data.extend_from_slice(&destination.name_hash);
         signed_data.extend_from_slice(&random_hash);
         signed_data.extend_from_slice(&ratchet_pub);
+        let stamp_ext = crate::stamps::test_announce_ext(&destination.hash, &public_key, &destination.name_hash);
+        signed_data.extend_from_slice(&stamp_ext);
         let signature = identity.sign(&signed_data);
         let mut announce_data = Vec::new();
         announce_data.extend_from_slice(&public_key);
@@ -12645,6 +12715,7 @@ pub(crate) mod tests {
         announce_data.extend_from_slice(&random_hash);
         announce_data.extend_from_slice(&ratchet_pub);
         announce_data.extend_from_slice(&signature);
+        announce_data.extend_from_slice(&stamp_ext);
         let mut announce_packet = Packet::new(
             Some(destination.clone()),
             announce_data,
@@ -12986,12 +13057,15 @@ pub(crate) mod tests {
                 signed_data.extend_from_slice(&public_key);
                 signed_data.extend_from_slice(&self.destination.name_hash);
                 signed_data.extend_from_slice(&blob);
+                let stamp_ext = crate::stamps::test_announce_ext(&self.destination.hash, &public_key, &self.destination.name_hash);
+                signed_data.extend_from_slice(&stamp_ext);
                 let signature = self.identity.sign(&signed_data);
                 let mut data = Vec::new();
                 data.extend_from_slice(&public_key);
                 data.extend_from_slice(&self.destination.name_hash);
                 data.extend_from_slice(&blob);
                 data.extend_from_slice(&signature);
+                data.extend_from_slice(&stamp_ext);
                 data
             }
 
@@ -13489,8 +13563,6 @@ pub(crate) mod tests {
         use super::*;
 
         const PR_IFACE: &str = "tpr-iface";
-        const HASH_LEN: usize = crate::reticulum::TRUNCATED_HASHLENGTH / 8;
-
         struct Fixture {
             captured: Arc<Mutex<Vec<Vec<u8>>>>,
             own_hash: Vec<u8>,
@@ -13738,6 +13810,10 @@ pub(crate) mod tests {
         /// only an attacker's frame gets to be this big, and that is exactly
         /// the frame under test.
         fn signed_announce(app_data_len: usize) -> (Vec<u8>, Vec<u8>) {
+            signed_announce_with(app_data_len, true)
+        }
+
+        fn signed_announce_with(app_data_len: usize, stamped: bool) -> (Vec<u8>, Vec<u8>) {
             let identity = Identity::new(true);
             let destination = Destination::new_inbound(
                 Some(identity.clone()),
@@ -13748,7 +13824,10 @@ pub(crate) mod tests {
             .expect("announce destination");
             let public_key = identity.get_public_key().expect("pubkey");
             let random_hash = [0x3Cu8; 10];
-            let app_data: Vec<u8> = std::iter::repeat(0x6Bu8).take(app_data_len).collect();
+            let mut app_data: Vec<u8> = std::iter::repeat(0x6Bu8).take(app_data_len).collect();
+            if stamped {
+                app_data.extend_from_slice(&crate::stamps::test_announce_ext(&destination.hash, &public_key, &destination.name_hash));
+            }
 
             let mut signed_data = Vec::new();
             signed_data.extend_from_slice(&destination.hash);
@@ -13810,6 +13889,36 @@ pub(crate) mod tests {
                 state.path_table.contains_key(&dest_hash)
             };
             assert!(known, "and its path is learned");
+            TRANSPORT.lock().unwrap().path_table.remove(&dest_hash);
+        }
+
+        /// RNS 1.6.2 Identity.validate_announce: while stamps are enforced
+        /// an announce whose app data does not end in a stamp worth
+        /// destination_cost is dropped, its signature notwithstanding.
+        #[test]
+        fn an_announce_without_a_stamp_is_dropped() {
+            let _test_guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+            let _state = fresh_state();
+
+            let (raw, dest_hash) = signed_announce_with(100, false);
+            deliver(raw);
+            let known = TRANSPORT.lock().unwrap().path_table.contains_key(&dest_hash);
+            assert!(!known, "an unstamped announce teaches no path");
+        }
+
+        /// A validly stamped announce: the application sees its app data
+        /// without the 18-byte extension, and the link cost it carries is
+        /// what a link request to it is stamped at.
+        #[test]
+        fn a_stamped_announce_hands_on_its_app_data_and_link_cost() {
+            let _test_guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+            let _state = fresh_state();
+
+            let (raw, dest_hash) = signed_announce(100);
+            assert!(deliver(raw));
+            assert!(TRANSPORT.lock().unwrap().path_table.contains_key(&dest_hash));
+            assert_eq!(Identity::recall_app_data(&dest_hash), Some(vec![0x6Bu8; 100]));
+            assert_eq!(crate::stamps::recall_link_cost(&dest_hash), Some(crate::stamps::quantize_cost(crate::stamps::settings().lr_cost)));
             TRANSPORT.lock().unwrap().path_table.remove(&dest_hash);
         }
 

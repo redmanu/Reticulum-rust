@@ -759,6 +759,24 @@ impl Destination {
 		self.request_handlers.remove(&path_hash).is_some()
 	}
 	
+	/// `Destination.stamp_material` (RNS 1.6): `hash + public_key +
+	/// name_hash`, what this destination's announce stamp is mined over.
+	pub fn stamp_material(&self) -> Result<Vec<u8>, String> {
+		let identity = self.identity.as_ref().ok_or("Cannot stamp destination without identity")?;
+		Ok(crate::stamps::destination_stamp_material(&self.hash, &identity.get_public_key()?, &self.name_hash))
+	}
+
+	/// `Destination.set_link_cost` (RNS 1.6): the link request stamp cost
+	/// this destination announces and requires, capped at 40. 0 disables.
+	pub fn set_link_cost(&self, cost: f64) {
+		crate::stamps::set_link_cost(&self.hash, cost);
+	}
+
+	/// `Destination.get_link_cost` (RNS 1.6): the cost set, or `lr_cost`.
+	pub fn get_link_cost(&self) -> f64 {
+		crate::stamps::get_link_cost(&self.hash)
+	}
+
 	/// Announce this destination on the network
 	/// Only SINGLE destinations with IN direction can be announced
 	pub fn announce(
@@ -784,7 +802,44 @@ impl Destination {
 			.unwrap_or(0);
 		
 		self.path_responses.retain(|_, (timestamp, _)| now - *timestamp < PR_TAG_WINDOW);
-		
+
+		// RNS 1.6.2 Destination.announce: with no stamp ready, the announce
+		// is queued for the stamper and emitted once its stamp is mined,
+		// rather than holding the caller for the search (at the default
+		// value of 25.0, tens of millions of hashes, once per destination:
+		// the stamp is persisted and reused). A cached path response needs
+		// no new stamp. A cheap stamp (a value below the reference's pooling
+		// threshold of 14) is mined inline instead, in generate_announce_data.
+		let cached_response = path_response && tag.as_ref().map_or(false, |t| self.path_responses.contains_key(t));
+		if send && !cached_response && crate::stamps::settings().stamp_destinations
+			&& crate::stamps::destination_stamp_is_slow()
+		{
+			let material = self.stamp_material()?;
+			if crate::stamps::cached_destination_stamp(&self.hash, &material).is_none() {
+				if crate::stamps::claim_destination_stamp_job(&self.hash) {
+					let mut deferred = self.clone();
+					let app_data = app_data.map(|d| d.to_vec());
+					thread::spawn(move || {
+						let stamped = crate::stamps::await_destination_stamp(&deferred.hash, &material);
+						crate::stamps::release_destination_stamp_job(&deferred.hash);
+						if stamped.is_none() {
+							crate::log(&format!("Could not generate destination stamp for {}, announce emission cancelled",
+								crate::prettyhexrep(&deferred.hash)), crate::LOG_WARNING, false, false);
+							return;
+						}
+						if let Err(e) = deferred.announce(app_data.as_deref(), path_response, attached_interface, tag, true) {
+							crate::log(&format!("Error while emitting stamped announce for {}: {}",
+								crate::prettyhexrep(&deferred.hash), e), crate::LOG_ERROR, false, false);
+						}
+					});
+				} else {
+					crate::log(&format!("Stamp generation for {} already running, dropping announce",
+						crate::prettyhexrep(&self.hash)), crate::LOG_DEBUG, false, false);
+				}
+				return Ok(None);
+			}
+		}
+
 		// Check for cached announce data if this is a path response with a tag
 		let announce_data = if path_response && tag.is_some() {
 			if let Some(cached) = tag.as_ref().and_then(|t| self.path_responses.get(t)) {
@@ -845,13 +900,27 @@ impl Destination {
 		tag: Option<Vec<u8>>,
 	) -> Result<Vec<u8>, String> {
 		// Determine app data to include
-		let announce_app_data = if let Some(data) = app_data {
+		let mut announce_app_data = if let Some(data) = app_data {
 			data.to_vec()
 		} else if let Some(default_data) = &self.default_app_data {
 			default_data.clone()
 		} else {
 			Vec::new()
 		};
+
+		// RNS 1.6.2 Destination._announce: the app data ends in the stamp
+		// extension, 0xC1 | flags | stamp | link cost (fraction, integer),
+		// inside the signed data. A 1.6.2 node drops an announce without a
+		// stamp worth its destination_cost (23.5 by default).
+		if crate::stamps::settings().stamp_destinations {
+			let material = self.stamp_material()?;
+			let Some((stamp, _value)) = crate::stamps::await_destination_stamp(&self.hash, &material) else {
+				return Err(format!("Could not generate destination stamp for {}, announce emission cancelled",
+					crate::prettyhexrep(&self.hash)));
+			};
+			let link_cost = crate::stamps::get_link_cost(&self.hash);
+			announce_app_data.extend_from_slice(&crate::stamps::announce_ext_payload(&stamp, link_cost, 0x00));
+		}
 		
 		// Build announce data
 		// Format: public_key + name_hash + random_hash + ratchet + signature + app_data
