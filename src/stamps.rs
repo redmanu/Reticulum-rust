@@ -865,8 +865,16 @@ pub fn destination_stamp_is_slow() -> bool {
 pub const DESTINATION_STAMP_EXTENSION: &str = ".dstamp";
 pub const STAMP_FILE_VERSION: i64 = 1;
 
+static STAMP_DIR: Lazy<Mutex<Option<PathBuf>>> = Lazy::new(|| Mutex::new(None));
+
+/// Keep destination stamps in `dir` instead of `<storage>/stamps` (None
+/// restores the default), for an embedder with its own storage layout.
+pub fn set_destination_stamp_dir(dir: Option<PathBuf>) {
+    *STAMP_DIR.lock().unwrap() = dir;
+}
+
 fn destination_stamp_file(destination_hash: &[u8], create: bool) -> Option<PathBuf> {
-    let dir = crate::reticulum::storage_path().join("stamps");
+    let dir = STAMP_DIR.lock().unwrap().clone().unwrap_or_else(|| crate::reticulum::storage_path().join("stamps"));
     if create && !dir.is_dir() && std::fs::create_dir_all(&dir).is_err() {
         log("An error occurred while creating destination stamp storage path", LOG_WARNING, false, false);
         return None;
@@ -959,6 +967,125 @@ mod tests {
         assert_eq!(hex(&full_hash(joined.as_bytes())), TAB_DIGEST);
         assert_eq!(TAB[0], 1u64 << MANTISSA_BITS);
         assert!(TAB.windows(2).all(|w| w[1] > w[0]));
+    }
+
+    // ── Parity with the reference: vectors made by RNS 1.6.2 itself ──────
+    //
+    // tests/fixtures/network_stamp_vectors.json is written by
+    // network_stamp_vectors.py beside it, which runs the exact RNS 1.6.2
+    // source: Stamps.target_from_fp/stamp_value/stamp_valid, an announce
+    // from Destination._announce, a path request extension from
+    // Transport.stamp_path_request and a link key from
+    // Stamps.generate_stamped_key, all at the reference's default costs.
+
+    const VECTORS: &str = include_str!("../tests/fixtures/network_stamp_vectors.json");
+
+    /// The committed vectors, or a freshly generated file named by
+    /// NETWORK_STAMP_VECTORS (Retichat parity/run_parity.sh).
+    fn vectors() -> serde_json::Value {
+        match std::env::var("NETWORK_STAMP_VECTORS") {
+            Ok(path) => serde_json::from_str(&std::fs::read_to_string(path).expect("vectors file")).expect("vectors"),
+            Err(_) => serde_json::from_str(VECTORS).expect("vectors"),
+        }
+    }
+    fn unhex(v: &serde_json::Value) -> Vec<u8> {
+        let s = v.as_str().expect("hex string");
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+    }
+
+    #[test]
+    fn every_target_is_the_reference_target() {
+        let v = vectors();
+        let mut all = Vec::with_capacity(33 * 25601);
+        for fp in 0..=STAMP_COST_CAP * COST_FP { all.extend_from_slice(&target_from_fp(fp)); }
+        assert_eq!(hex(&full_hash(&all)), v["primitives"]["target_digest"].as_str().unwrap(),
+                   "sha256 of target_from_fp(fp) for fp in 0..=25600, 33 bytes each");
+        for pair in v["primitives"]["cost_to_fp"].as_array().unwrap() {
+            let cost = pair[0].as_f64().unwrap();
+            assert_eq!(cost_to_fp(cost) as u64, pair[1].as_u64().unwrap(), "cost_to_fp({cost})");
+        }
+    }
+
+    #[test]
+    fn every_value_and_verdict_is_the_reference_one() {
+        let v = vectors();
+        let entries = v["primitives"]["values"].as_array().unwrap();
+        assert!(entries.len() >= 1000);
+        let mut checks = 0;
+        for e in entries {
+            let material = unhex(&e["material"]);
+            let stamp = unhex(&e["stamp"]);
+            assert_eq!(stamp_value_fp(&material, &stamp) as u64, e["value_fp"].as_u64().unwrap(),
+                       "stamp_value for {}", hex(&stamp));
+            for (cost, valid) in e["costs"].as_array().unwrap().iter().zip(e["valid"].as_array().unwrap()) {
+                let cost = cost.as_f64().unwrap();
+                assert_eq!(stamp_valid(&stamp, cost, &material), valid.as_bool().unwrap(),
+                           "stamp_valid({}, {cost})", hex(&stamp));
+                checks += 1;
+            }
+        }
+        assert!(checks > 10_000);
+    }
+
+    #[test]
+    fn an_announce_stamped_by_the_reference_is_valid_here() {
+        let v = vectors();
+        let a = &v["announce"];
+        let raw = unhex(&a["raw"]);
+        // HEADER_1 announce: flags, hops, destination hash, context, data.
+        let context_flag = (raw[0] >> 5) & 0x01;
+        let destination_hash = &raw[2..18];
+        let data = &raw[19..];
+        assert_eq!(destination_hash, unhex(&a["destination_hash"]).as_slice());
+        let public_key = &data[..64];
+        let name_hash = &data[64..74];
+        let sig_end = 64 + 10 + 10 + if context_flag == 1 { 32 } else { 0 } + 64;
+        let app_data = &data[sig_end..];
+        assert!(crate::identity::Identity::validate_announce(data, Some(destination_hash), Some(public_key), context_flag),
+                "the signature covers the extension");
+        let expected_value = a["stamp_value"].as_f64().unwrap();
+        assert!(expected_value >= 25.0, "mined at DESTINATION_VALUE");
+        match check_announce_stamp(destination_hash, public_key, name_hash, app_data, StampSettings::reference().destination_cost) {
+            AnnounceStamp::Valid { value, link_cost, app_data_len } => {
+                assert_eq!(value, expected_value);
+                assert_eq!(link_cost, a["link_cost"].as_f64().unwrap());
+                assert_eq!(&app_data[..app_data_len], unhex(&a["app_data"]).as_slice());
+            }
+            other => panic!("the reference's announce stamp is {other:?} here"),
+        }
+        // One bit off anywhere in the stamp and it no longer holds at 25.
+        let mut tampered = app_data.to_vec();
+        let at = tampered.len() - EXTPAYLOADLENGTH + EXTHEADERLENGTH;
+        tampered[at] ^= 0x01;
+        assert!(!matches!(check_announce_stamp(destination_hash, public_key, name_hash, &tampered, expected_value),
+                          AnnounceStamp::Valid { .. }));
+    }
+
+    #[test]
+    fn a_path_request_stamped_by_the_reference_is_valid_here() {
+        let v = vectors();
+        let p = &v["path_request"];
+        let data = unhex(&p["data"]);
+        assert_eq!(data.len(), PR_STAMPED_LENGTH);
+        let pr = parse_path_request(&data).expect("parsed");
+        assert_eq!(pr.destination_hash, unhex(&p["destination_hash"]));
+        assert_eq!(pr.tag, unhex(&p["tag"]));
+        assert_eq!(check_path_request_stamp(&pr, StampSettings::reference().pr_cost),
+                   PathRequestStamp::Valid(p["stamp_value"].as_f64().unwrap()));
+    }
+
+    #[test]
+    fn a_link_request_key_stamped_by_the_reference_is_valid_here() {
+        let v = vectors();
+        let l = &v["link_request"];
+        let destination_hash = unhex(&l["destination_hash"]);
+        let data = unhex(&l["data"]);
+        assert_eq!(data.len(), 64 + 3);
+        let (pub_bytes, sig_pub) = (&data[..32], &data[32..64]);
+        assert!(link_request_stamp_valid(&destination_hash, pub_bytes, sig_pub, StampSettings::reference().lr_cost));
+        assert_eq!(link_request_stamp_value(&destination_hash, pub_bytes, sig_pub), l["stamp_value"].as_f64().unwrap());
+        let prv: [u8; 32] = unhex(&l["private_key"]).try_into().unwrap();
+        assert_eq!(X25519PublicKey::from(&X25519PrivateKey::from(prv)).as_bytes(), pub_bytes);
     }
 
     #[test]
