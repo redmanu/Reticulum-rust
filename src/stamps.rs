@@ -1036,6 +1036,34 @@ mod tests {
     }
 
     #[test]
+    fn link_requests_are_stamped_at_the_announced_cost() {
+        let announced = crate::identity::get_random_hash();
+        let unknown = crate::identity::get_random_hash();
+        let disabled = crate::identity::get_random_hash();
+        remember_link_cost(&announced, 9.75);
+        remember_link_cost(&disabled, 0.0);
+        assert_eq!(link_request_cost(&announced), Some(9.75));
+        // ALWAYS_STAMP_LRS: a destination that announced no cost gets LR_COST.
+        assert_eq!(link_request_cost(&unknown), Some(settings().lr_cost));
+        // A destination announcing 0 takes unstamped link requests.
+        assert_eq!(link_request_cost(&disabled), None);
+    }
+
+    #[test]
+    fn a_link_request_key_is_checked_against_our_link_cost() {
+        let ours = crate::identity::get_random_hash();
+        set_link_cost(&ours, 6.0);
+        assert_eq!(get_link_cost(&ours), 6.0);
+        set_link_cost(&ours, 99.0);
+        assert_eq!(get_link_cost(&ours), LINK_COST_CAP, "capped at LINK_COST_CAP");
+        set_link_cost(&ours, 6.0);
+        let sig_pub = [7u8; 32];
+        let key = generate_stamped_key(&[&ours[..], &sig_pub[..]].concat(), 6.0, None).unwrap();
+        assert!(link_request_stamp_valid(&ours, &key.public_bytes, &sig_pub, get_link_cost(&ours)));
+        assert!(link_request_stamp_value(&ours, &key.public_bytes, &sig_pub) >= 6.0);
+    }
+
+    #[test]
     fn announce_extensions_round_trip() {
         let dh = [4u8; 16]; let pk = [5u8; 64]; let nh = [6u8; 10];
         let material = destination_stamp_material(&dh, &pk, &nh);

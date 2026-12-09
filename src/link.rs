@@ -1669,6 +1669,9 @@ pub const STATE_CLOSED: u8 = 0x04;
 pub const REASON_TIMEOUT: u8 = 0x01;
 pub const REASON_INITIATOR_CLOSED: u8 = 0x02;
 pub const REASON_DESTINATION_CLOSED: u8 = 0x03;
+/// `Link.STAMP_FAILURE` (RNS 1.6): the link request's stamped key could not
+/// be generated in time.
+pub const REASON_STAMP_FAILURE: u8 = 0x04;
 
 // Resource acceptance strategies
 pub const ACCEPT_NONE: u8 = 0x00;
@@ -2207,6 +2210,18 @@ impl Link {
         let peer_pub_bytes = data[..ECPUBSIZE / 2].to_vec();         // X25519 (32 bytes)
         let peer_sig_pub_bytes = data[ECPUBSIZE / 2..ECPUBSIZE].to_vec(); // Ed25519 (32 bytes)
 
+        // RNS 1.6.2 Link.validate_request: the requester's X25519 key is a
+        // stamp over our destination hash + its Ed25519 key, and must be
+        // worth our destination's link cost while LR_STAMPS_ENFORCED.
+        let link_cost = crate::stamps::get_link_cost(&owner.hash);
+        let stamp_value = crate::stamps::link_request_stamp_value(&owner.hash, &peer_pub_bytes, &peer_sig_pub_bytes);
+        if crate::stamps::settings().lr_stamps_enforced
+            && !crate::stamps::link_request_stamp_valid(&owner.hash, &peer_pub_bytes, &peer_sig_pub_bytes, link_cost)
+        {
+            return Err(format!("Insufficient link request stamp value {}", stamp_value));
+        }
+        crate::log(&format!("Validating link request with value {}", stamp_value), crate::LOG_DEBUG, false, false);
+
         // Create inbound link
         let mut link = Link::new_inbound(owner.clone())?;
         link.load_peer(peer_pub_bytes, peer_sig_pub_bytes)?;
@@ -2305,9 +2320,7 @@ impl Link {
             return Err("Cannot initiate inbound link".to_string());
         }
 
-        let mut x25519_private = [0u8; 32];
-        rand::rngs::OsRng.fill_bytes(&mut x25519_private);
-        let x25519_public = X25519PublicKey::from(&X25519PrivateKey::from(x25519_private));
+        let destination = self.destination.lock().map_err(|_| "Destination lock poisoned")?.clone();
 
         let signing_identity = Identity::new(true);
         let signing_private = signing_identity.get_private_key()?;
@@ -2315,17 +2328,48 @@ impl Link {
         if signing_private.len() != 64 || signing_public.len() != 64 {
             return Err("Invalid generated key sizes for link initiation".to_string());
         }
+        let sig_pub_bytes = signing_public[32..64].to_vec();
+
+        // RNS 1.6.2 Link.__init__/__initiate: the ephemeral X25519 key is a
+        // stamp worth the link cost the destination announced (LR_COST when
+        // it announced none and ALWAYS_STAMP_LRS), mined over
+        // destination_hash + the ephemeral Ed25519 key, within
+        // LINK_STAMP_TIMEOUT. A 1.6.2 destination refuses a link request
+        // whose key falls short. Without a cost the key is plain random.
+        let (x25519_private, x25519_public) = match crate::stamps::link_request_cost(&destination.hash) {
+            Some(cost) => {
+                let material = [destination.hash.as_slice(), sig_pub_bytes.as_slice()].concat();
+                let timeout = std::time::Duration::from_secs_f64(crate::stamps::settings().link_stamp_timeout.max(0.020));
+                crate::log(&format!("Starting stamp generation for link request to {}", crate::prettyhexrep(&destination.hash)),
+                    crate::LOG_DEBUG, false, false);
+                match crate::stamps::generate_stamped_key(&material, cost, Some(timeout)) {
+                    Some(key) => (key.private_bytes, key.public_bytes),
+                    None => {
+                        crate::log(&format!("Stamp generation failed or timed out for link request to {}", crate::prettyhexrep(&destination.hash)),
+                            crate::LOG_NOTICE, false, false);
+                        self.state = STATE_CLOSED;
+                        self.status = STATE_CLOSED;
+                        self.teardown_reason = REASON_STAMP_FAILURE;
+                        return Err("Link request stamp generation failed".to_string());
+                    }
+                }
+            }
+            None => {
+                let mut x25519_private = [0u8; 32];
+                rand::rngs::OsRng.fill_bytes(&mut x25519_private);
+                let x25519_public = X25519PublicKey::from(&X25519PrivateKey::from(x25519_private));
+                (x25519_private, *x25519_public.as_bytes())
+            }
+        };
 
         self.prv_bytes = Some(x25519_private.to_vec());
-        self.pub_bytes = Some(x25519_public.as_bytes().to_vec());
+        self.pub_bytes = Some(x25519_public.to_vec());
         self.sig_prv_bytes = Some(signing_private[32..64].to_vec());
-        self.sig_pub_bytes = Some(signing_public[32..64].to_vec());
+        self.sig_pub_bytes = Some(sig_pub_bytes);
 
         let mut request_data = self.pub_bytes.clone().ok_or("Missing link public key")?;
         request_data.extend_from_slice(&self.sig_pub_bytes.clone().ok_or("Missing link signing public key")?);
         request_data.extend_from_slice(&signalling_bytes(reticulum::MTU, self.mode)?);
-
-        let destination = self.destination.lock().map_err(|_| "Destination lock poisoned")?.clone();
 
         // Calculate establishment timeout based on hops and first hop latency (matches Python Link.__init__)
         let dest_hash = destination.hash.clone();
@@ -5379,6 +5423,34 @@ fn now_seconds() -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// RNS 1.6.2 Link.validate_request refuses a link request whose X25519
+    /// key, as a stamp over the destination hash and the requester's
+    /// Ed25519 key, falls short of the destination's link cost.
+    #[test]
+    fn a_link_request_whose_key_falls_short_of_the_link_cost_is_refused() {
+        let owner = crate::destination::Destination::new_inbound(
+            Some(Identity::new(true)),
+            DestinationType::Single,
+            "lrstamp".to_string(),
+            vec!["refused".to_string()],
+        )
+        .expect("owner");
+        crate::stamps::set_link_cost(&owner.hash, 30.0);
+        let sig_pub = Identity::new(true).get_public_key().unwrap()[32..64].to_vec();
+        // A random key worth less than 30 (all but one in 2^30 are).
+        let weak = (0..).map(|_| {
+            let mut prv = [0u8; 32];
+            rand::rngs::OsRng.fill_bytes(&mut prv);
+            *X25519PublicKey::from(&X25519PrivateKey::from(prv)).as_bytes()
+        }).find(|pubkey| crate::stamps::link_request_stamp_value(&owner.hash, pubkey, &sig_pub) < 30.0).unwrap();
+        let mut data = weak.to_vec();
+        data.extend_from_slice(&sig_pub);
+        let packet = Packet::new(None, data.clone(), packet::LINKREQUEST, packet::NONE, crate::transport::BROADCAST,
+                                 packet::HEADER_1, None, None, false, 0);
+        let refused = Link::validate_request(&owner, &data, &packet).err().expect("refused");
+        assert!(refused.starts_with("Insufficient link request stamp value"), "{refused}");
+    }
 
     /// RNS/Link.py request() and handle_request() take a value and pack it
     /// (`umsgpack.packb([time.time(), path_hash, data])`, `packb([request_id,
