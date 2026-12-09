@@ -23,6 +23,7 @@ pub mod interface_writer;
 pub mod interfaces;
 pub mod link;
 pub mod lxstamper;
+pub mod stamps;
 pub mod packet;
 pub mod send_assertion;
 pub mod resolver;
