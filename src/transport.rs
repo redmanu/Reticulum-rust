@@ -2389,32 +2389,31 @@ impl Transport {
         }
 
         let destination_hash = &data[0..crate::reticulum::TRUNCATED_HASHLENGTH / 8];
-        
-        // Extract requesting transport instance ID if present
-        let requesting_transport_instance = if data.len() > (crate::reticulum::TRUNCATED_HASHLENGTH / 8) * 2 {
-            Some(&data[crate::reticulum::TRUNCATED_HASHLENGTH / 8..(crate::reticulum::TRUNCATED_HASHLENGTH / 8) * 2])
-        } else {
-            None
-        };
-        
-        // Extract tag bytes if present
-        let mut tag_bytes: Option<Vec<u8>> = None;
-        if data.len() > (crate::reticulum::TRUNCATED_HASHLENGTH / 8) * 2 {
-            let raw_tags = &data[(crate::reticulum::TRUNCATED_HASHLENGTH / 8) * 2..];
-            if !raw_tags.is_empty() {
-                let max_len = crate::reticulum::TRUNCATED_HASHLENGTH / 8;
-                let slice_end = raw_tags.len().min(max_len);
-                tag_bytes = Some(raw_tags[..slice_end].to_vec());
-            }
-        } else if data.len() > crate::reticulum::TRUNCATED_HASHLENGTH / 8 {
-            let raw_tags = &data[crate::reticulum::TRUNCATED_HASHLENGTH / 8..];
-            if !raw_tags.is_empty() {
-                let max_len = crate::reticulum::TRUNCATED_HASHLENGTH / 8;
-                let slice_end = raw_tags.len().min(max_len);
-                tag_bytes = Some(raw_tags[..slice_end].to_vec());
-            }
+
+        // RNS 1.6.2 Transport.inbound: a path request longer than the stamped
+        // format, or of any length but the stamped (64), unstamped (48) and
+        // legacy (32) ones, is a protocol violation and is dropped.
+        if data.len() > crate::stamps::PR_STAMPED_LENGTH {
+            crate::log(&format!("Excessive path request size of {} bytes", data.len()), crate::LOG_DEBUG, false, false);
+            return;
         }
-        
+
+        // Transport.parse_path_request: destination_hash | transport_id | tag
+        // | ext, where ext is the 1.6 stamp extension of a 64-byte request.
+        let parsed = crate::stamps::parse_path_request(data);
+        let requesting_transport_instance = parsed.as_ref().and_then(|p| p.transport_id.clone());
+        let tag_bytes: Option<Vec<u8>> = parsed.as_ref().map(|p| p.tag.clone()).filter(|t| !t.is_empty());
+        let ext_payload: Option<Vec<u8>> = parsed.as_ref().and_then(|p| p.ext_payload.clone());
+
+        if parsed.is_some()
+            && data.len() != crate::stamps::PR_STAMPED_LENGTH
+            && data.len() != crate::stamps::PR_LENGTH
+            && data.len() != crate::stamps::PR_LEGACY_LENGTH
+        {
+            crate::log(&format!("Invalid path request size {}", data.len()), crate::LOG_DEBUG, false, false);
+            return;
+        }
+
         let is_from_local_client = Transport::from_local_client(packet);
 
         // RNS/Transport.py:1838-1840 — a path request without a tag is a
@@ -2468,15 +2467,47 @@ impl Transport {
             return;
         }
 
+        // RNS 1.6.2 Transport.inbound: the stamp is checked after the tag is
+        // recorded, against the path request cost, and a request without a
+        // sufficient stamp goes no further while stamps are enforced.
+        let stamp_settings = crate::stamps::settings();
+        if stamp_settings.stamps_enabled {
+            let check = match parsed.as_ref() {
+                Some(pr) => crate::stamps::check_path_request_stamp(pr, stamp_settings.pr_cost),
+                None => crate::stamps::PathRequestStamp::Unstamped,
+            };
+            match &check {
+                crate::stamps::PathRequestStamp::Valid(value) => crate::log(
+                    &format!("Stamped path request for {} with value {}", crate::hexrep(destination_hash, true), value),
+                    crate::LOG_EXTREME, false, false),
+                crate::stamps::PathRequestStamp::Insufficient { value, lenient_relay: true } => crate::log(
+                    &format!("Unstamped relayed path request from stamp-aware node for {} (v:{})", crate::hexrep(destination_hash, true), value),
+                    crate::LOG_DEBUG, false, false),
+                crate::stamps::PathRequestStamp::Insufficient { value, lenient_relay: false } => crate::log(
+                    &format!("Invalid or insufficient (v:{}) path request stamp for {}", value, crate::hexrep(destination_hash, true)),
+                    crate::LOG_DEBUG, false, false),
+                crate::stamps::PathRequestStamp::Unrecognized => crate::log(
+                    &format!("Unrecognized stamp payload in path request for {}", crate::hexrep(destination_hash, true)),
+                    crate::LOG_DEBUG, false, false),
+                crate::stamps::PathRequestStamp::Unstamped => crate::log(
+                    &format!("Unstamped path request for {}", crate::hexrep(destination_hash, true)),
+                    crate::LOG_EXTREME, false, false),
+            }
+            if !check.is_valid() && stamp_settings.stamps_enforced {
+                return;
+            }
+        }
+
         // Own destinations are answered from inside `path_request` (the
         // `local_dest_index` branch), reached through this same tagged,
         // deduplicated path as every other request.
-        Transport::path_request(
+        Transport::path_request_ext(
             destination_hash.to_vec(),
             is_from_local_client,
             packet.receiving_interface.clone(),
-            requesting_transport_instance.map(|b| b.to_vec()),
+            requesting_transport_instance,
             Some(tag_bytes),
+            ext_payload,
         );
     }
     
@@ -2495,6 +2526,20 @@ impl Transport {
         attached_interface: Option<String>,
         requestor_transport_id: Option<Vec<u8>>,
         tag: Option<Vec<u8>>,
+    ) {
+        Transport::path_request_ext(destination_hash, is_from_local_client, attached_interface, requestor_transport_id, tag, None)
+    }
+
+    /// `Transport.path_request` of RNS 1.6.2, with the stamp extension the
+    /// request arrived with (`ext_payload`), which every request made on its
+    /// behalf carries on unchanged, under the same tag.
+    pub fn path_request_ext(
+        destination_hash: Vec<u8>,
+        is_from_local_client: bool,
+        attached_interface: Option<String>,
+        requestor_transport_id: Option<Vec<u8>>,
+        tag: Option<Vec<u8>>,
+        ext_payload: Option<Vec<u8>>,
     ) {
         let interface_str = attached_interface
             .as_ref()
@@ -2806,15 +2851,19 @@ impl Transport {
                 false,
                 false,
             );
-            let request_tag = Identity::get_random_hash();
+            // RNS 1.6.2 forwards a local client's request under its own tag
+            // with its own stamp extension (`request_path(destination_hash,
+            // interface, tag=tag, ext_payload=ext_payload)`): a stamp is
+            // mined over destination_hash + tag, so a fresh tag would void
+            // it. Without an extension the request is stamped here.
+            let request_tag = tag.clone().unwrap_or_else(Identity::get_random_hash);
             for name in interface_list {
                 if Some(&name) != attached_interface.as_ref() {
-                    Transport::request_path(
+                    Transport::request_path_with_ext(
                         &destination_hash,
                         Some(request_tag.clone()),
                         Some(name),
-                        None,
-                        None,
+                        ext_payload.clone(),
                     );
                 }
             }
@@ -2866,12 +2915,17 @@ impl Transport {
                 .collect();
             drop(state);
 
+            // RNS 1.6.2: a request that arrived unstamped (accepted because
+            // stamps are not enforced) is relayed with the lenient-relay
+            // extension, 0xC1 0xFF and a zero stamp, rather than stamped
+            // here.
+            let ext_payload = Self::relay_ext_payload(ext_payload);
             for name in interface_list {
                 if Some(&name) != attached_interface.as_ref() {
                     // Use the tag extracted from this path request on the new
                     // path requests as well, to avoid potential loops
                     // (RNS/Transport.py path_request, `recursive=True`).
-                    Transport::request_path_recursive(&destination_hash, name, tag.clone());
+                    Transport::request_path_recursive(&destination_hash, name, tag.clone(), ext_payload.clone());
                 }
             }
             return;
@@ -2880,6 +2934,7 @@ impl Transport {
         if !is_from_local_client && !state.local_client_interfaces.is_empty() {
             let local_clients: Vec<String> = state.local_client_interfaces.iter().map(|i| i.name.clone()).collect();
             drop(state);
+            let ext_payload = Self::relay_ext_payload(ext_payload);
             log(
                 &format!(
                     "Forwarding path request for {}{} to local clients",
@@ -2890,8 +2945,9 @@ impl Transport {
                 false,
                 false,
             );
+            // As RNS 1.6.2, under the request's own tag and extension.
             for name in local_clients {
-                Transport::request_path(&destination_hash, None, Some(name), None, None);
+                Transport::request_path_with_ext(&destination_hash, tag.clone(), Some(name), ext_payload.clone());
             }
             return;
         }
@@ -7277,7 +7333,18 @@ impl Transport {
     /// rather than queued while that interface has announces waiting or is
     /// still inside its cap window — a node discovering paths for others must
     /// not be able to spend more of an interface than its own announces may.
-    fn request_path_recursive(destination_hash: &[u8], on_interface: String, tag: Option<Vec<u8>>) {
+    /// The extension a relayed path request carries: the one it arrived
+    /// with, or, for one that arrived unstamped while this node stamps its
+    /// own, the lenient-relay extension (RNS 1.6.2 `Transport.path_request`).
+    fn relay_ext_payload(ext_payload: Option<Vec<u8>>) -> Option<Vec<u8>> {
+        match ext_payload {
+            Some(ext) => Some(ext),
+            None if crate::stamps::settings().stamp_prs => Some(crate::stamps::pr_lenient_relay_payload()),
+            None => None,
+        }
+    }
+
+    fn request_path_recursive(destination_hash: &[u8], on_interface: String, tag: Option<Vec<u8>>, ext_payload: Option<Vec<u8>>) {
         {
             let mut state = TRANSPORT.lock().unwrap();
             let transport_enabled = state.transport_enabled;
@@ -7297,11 +7364,13 @@ impl Transport {
                     );
                     return;
                 }
-                // destination_hash + [transport identity hash] + tag
+                // destination_hash + transport identity hash + tag [+ ext]
+                let _ = transport_enabled;
                 let hash_len = crate::reticulum::TRUNCATED_HASHLENGTH / 8;
                 let data_len = destination_hash.len()
-                    + if transport_enabled { hash_len } else { 0 }
-                    + tag.as_ref().map(|t| t.len()).unwrap_or(hash_len);
+                    + hash_len
+                    + tag.as_ref().map(|t| t.len().min(hash_len)).unwrap_or(hash_len)
+                    + ext_payload.as_ref().map(|e| e.len()).unwrap_or(0);
                 if let Some(bitrate) = iface.bitrate.filter(|b| *b > 0.0) {
                     let cap = if iface.announce_cap > 0.0 {
                         iface.announce_cap
@@ -7313,7 +7382,50 @@ impl Transport {
                 }
             }
         }
-        Transport::request_path(destination_hash, None, Some(on_interface), None, tag);
+        Transport::request_path_with_ext(destination_hash, tag, Some(on_interface), ext_payload);
+    }
+
+    /// `Transport.request_path(destination_hash, on_interface, tag,
+    /// ext_payload)` of RNS 1.6.2: a request carrying `ext_payload` as given
+    /// (a relayed request), or, when it is None, stamped here at `pr_value`
+    /// over `destination_hash + tag` (while `stamp_prs` is on).
+    pub fn request_path_with_ext(
+        destination_hash: &[u8],
+        tag: Option<Vec<u8>>,
+        attached_interface: Option<String>,
+        ext_payload: Option<Vec<u8>>,
+    ) {
+        Transport::request_path_inner(destination_hash, tag, attached_interface, ext_payload)
+    }
+
+    /// The data of a path request: `destination_hash | transport_id | tag`
+    /// and, from RNS 1.6, the stamp extension. From 1.6.0 a path request
+    /// always carries the transport identity hash, transport enabled or not,
+    /// and its tag is 16 bytes. None when a stamp was due and could not be
+    /// generated in time, in which case the reference emits nothing.
+    pub fn path_request_data(
+        destination_hash: &[u8],
+        transport_id: Option<&[u8]>,
+        tag: &[u8],
+        ext_payload: Option<Vec<u8>>,
+    ) -> Option<Vec<u8>> {
+        let tag = &tag[..tag.len().min(crate::reticulum::TRUNCATED_HASHLENGTH / 8)];
+        let mut data = destination_hash.to_vec();
+        if let Some(tid) = transport_id {
+            data.extend_from_slice(tid);
+        }
+        data.extend_from_slice(tag);
+        match ext_payload {
+            Some(ext) if transport_id.is_some() => data.extend_from_slice(&ext),
+            Some(_) => {}
+            // A request without a transport ID cannot carry an extension: it
+            // would not parse as the stamped format.
+            None if crate::stamps::settings().stamp_prs && transport_id.is_some() => {
+                data.extend_from_slice(&crate::stamps::stamp_path_request(destination_hash, tag)?);
+            }
+            None => {}
+        }
+        Some(data)
     }
 
     pub fn request_path(
@@ -7339,9 +7451,18 @@ impl Transport {
         //      spawning a fresh OS thread per call.  This bounds resource
         //      use even when jobs() flushes many deferred path-requests in
         //      a single tick.
-        let destination_hash_owned = destination_hash.to_vec();
         let request_tag = request_tag.or(tag);
         let _ = requestor_transport_id;
+        Transport::request_path_inner(destination_hash, request_tag, attached_interface, None)
+    }
+
+    fn request_path_inner(
+        destination_hash: &[u8],
+        request_tag: Option<Vec<u8>>,
+        attached_interface: Option<String>,
+        ext_payload: Option<Vec<u8>>,
+    ) {
+        let destination_hash_owned = destination_hash.to_vec();
 
         // Record dedup timestamp synchronously, before queueing.
         if let Ok(mut state) = TRANSPORT.lock() {
@@ -7353,18 +7474,18 @@ impl Transport {
         let dest_for_job = destination_hash_owned;
         spawn_transport_task(move || {
             let request_tag = request_tag.unwrap_or_else(|| Identity::get_random_hash());
-            let path_request_data = {
+            let transport_id = {
                 let state = TRANSPORT.lock().unwrap();
-                let mut data = dest_for_job.clone();
-                if state.transport_enabled {
-                    if let Some(identity) = &state.identity {
-                        if let Some(hash) = identity.hash.as_ref() {
-                            data.extend_from_slice(hash);
-                        }
-                    }
-                }
-                data.extend_from_slice(&request_tag);
-                data
+                state.identity.as_ref().and_then(|identity| identity.hash.clone())
+            };
+            // The stamp (when one is due) is mined here, on the transport
+            // task, with the Transport lock released: at the default 15.8 it
+            // is tens of thousands of hashes. The reference mines it on its
+            // stamper thread and emits once it is ready, as here.
+            let Some(path_request_data) =
+                Transport::path_request_data(&dest_for_job, transport_id.as_deref(), &request_tag, ext_payload)
+            else {
+                return;
             };
 
             let path_request_destination = Destination::new_outbound(
@@ -13482,14 +13603,23 @@ pub(crate) mod tests {
             );
         }
 
+        /// A path request as RNS 1.6.2 sends it: destination_hash |
+        /// transport_id | tag | 0xC1 0x00 | stamp, the stamp mined here at
+        /// the configured pr_value.
+        fn stamped(destination_hash: &[u8], tag: &[u8]) -> Vec<u8> {
+            let transport_id = Identity::get_random_hash();
+            let data = Transport::path_request_data(destination_hash, Some(&transport_id), tag, None)
+                .expect("a path request stamp");
+            assert_eq!(data.len(), crate::stamps::PR_STAMPED_LENGTH);
+            data
+        }
+
         #[test]
         fn tagged_request_for_an_own_destination_is_answered() {
             let _test_guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
             let fixture = Fixture::new();
 
-            let mut data = fixture.own_hash.clone();
-            data.extend_from_slice(&Identity::get_random_hash());
-            fixture.deliver(&data);
+            fixture.deliver(&stamped(&fixture.own_hash, &Identity::get_random_hash()));
 
             assert_eq!(
                 fixture.answers(), 1,
@@ -13502,8 +13632,7 @@ pub(crate) mod tests {
             let _test_guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
             let fixture = Fixture::new();
 
-            let mut data = fixture.own_hash.clone();
-            data.extend_from_slice(&Identity::get_random_hash());
+            let data = stamped(&fixture.own_hash, &Identity::get_random_hash());
             fixture.deliver(&data);
             fixture.deliver(&data);
 
@@ -13514,35 +13643,24 @@ pub(crate) mod tests {
             );
         }
 
+        /// RNS 1.6.2 Transport.inbound accepts path requests of 64 (stamped),
+        /// 48 (unstamped) and 32 (legacy) bytes only. Until 1.6 a request
+        /// with a tag longer than 16 bytes was read with the tag truncated;
+        /// 1.6.2 drops it as a protocol violation before reading it.
         #[test]
-        fn an_oversized_tag_is_truncated_to_sixteen_bytes_and_dedupes() {
+        fn a_request_of_a_size_the_reference_does_not_accept_is_dropped() {
             let _test_guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
             let fixture = Fixture::new();
 
-            let transport_id = Identity::get_random_hash();
-            let long_tag: Vec<u8> = (0u8..20).collect();
-
-            // destination_hash + transport instance id + a 20-byte tag
             let mut long = fixture.own_hash.clone();
-            long.extend_from_slice(&transport_id);
-            long.extend_from_slice(&long_tag);
+            long.extend_from_slice(&Identity::get_random_hash());
+            long.extend(0u8..20);
             fixture.deliver(&long);
-            assert_eq!(fixture.answers(), 1, "the first request is answered");
+            let mut excessive = stamped(&fixture.own_hash, &Identity::get_random_hash());
+            excessive.push(0);
+            fixture.deliver(&excessive);
 
-            // The same request carrying only the first 16 bytes of that tag
-            // must collide with the truncated form already recorded.
-            let mut short = fixture.own_hash.clone();
-            short.extend_from_slice(&transport_id);
-            short.extend_from_slice(&long_tag[..HASH_LEN]);
-            fixture.deliver(&short);
-
-            assert_eq!(
-                fixture.answers(), 1,
-                "RNS/Transport.py:1855-1856 truncates a tag longer than \
-                 TRUNCATED_HASHLENGTH//8 before building the unique tag, so a 20-byte tag and \
-                 its 16-byte prefix are the same request. Regression: the tag is being used \
-                 untruncated and dedup no longer catches the pair."
-            );
+            assert_eq!(fixture.answers(), 0);
         }
 
         #[test]
@@ -13550,8 +13668,7 @@ pub(crate) mod tests {
             let _test_guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
             let fixture = Fixture::new();
 
-            let mut data = fixture.own_hash.clone();
-            data.extend_from_slice(&Identity::get_random_hash());
+            let data = stamped(&fixture.own_hash, &Identity::get_random_hash());
             fixture.deliver(&data);
             assert_eq!(fixture.answers(), 1);
 
@@ -13569,6 +13686,37 @@ pub(crate) mod tests {
                 "a rotation must not re-open a request that was already answered — that is \
                  what discovery_pr_tags_prev is for (RNS/Transport.py:1850)"
             );
+        }
+
+        /// RNS 1.6.2 enforces path request stamps by default: an unstamped
+        /// request (48 or 32 bytes), one whose stamp falls short of pr_cost,
+        /// and one a stamp-aware relay forwarded for an unstamping node
+        /// (flags 0xFF, zero stamp) all go unanswered.
+        #[test]
+        fn requests_without_a_sufficient_stamp_are_dropped() {
+            let _test_guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+            let fixture = Fixture::new();
+            assert!(crate::stamps::settings().stamps_enforced, "enforced by default, as the reference");
+
+            let tid = Identity::get_random_hash();
+            let unstamped = [&fixture.own_hash[..], &tid[..], &Identity::get_random_hash()[..]].concat();
+            fixture.deliver(&unstamped);
+            let legacy = [&fixture.own_hash[..], &Identity::get_random_hash()[..]].concat();
+            fixture.deliver(&legacy);
+
+            let tag = Identity::get_random_hash();
+            let material = crate::stamps::pr_stamp_material(&fixture.own_hash, &tag);
+            let weak = (0u64..).map(|n| { let mut s = n.to_be_bytes().to_vec(); s.resize(crate::stamps::STAMPLENGTH, 0); s })
+                .find(|s| crate::stamps::stamp_value(&material, s) < crate::stamps::settings().pr_cost)
+                .unwrap();
+            let insufficient = [&fixture.own_hash[..], &tid[..], &tag[..], &crate::stamps::pr_ext_payload(&weak)[..]].concat();
+            fixture.deliver(&insufficient);
+
+            let lenient = [&fixture.own_hash[..], &tid[..], &Identity::get_random_hash()[..],
+                           &crate::stamps::pr_lenient_relay_payload()[..]].concat();
+            fixture.deliver(&lenient);
+
+            assert_eq!(fixture.answers(), 0);
         }
     }
 
