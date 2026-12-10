@@ -59,7 +59,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -438,6 +438,42 @@ fn worker_count(pooled: bool) -> usize {
     }
 }
 
+/// Extra search threads in use across the whole process. Every search keeps
+/// its calling thread; the extra threads of all concurrent searches together
+/// stay within `worker_count(true) - 1`, so N simultaneous jobs cannot spawn
+/// N x cores threads. Ported from WickedBravus/Reticulum-rust (rns-1.6.2,
+/// `WorkerBudgetGuard`).
+static ACTIVE_STAMP_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+struct WorkerBudgetGuard { reserved_extra: usize }
+
+impl WorkerBudgetGuard {
+    fn acquire(requested: usize, global_cap: usize) -> (usize, Self) {
+        if requested <= 1 || global_cap <= 1 { return (1, Self { reserved_extra: 0 }); }
+        let max_extra = requested - 1;
+        let cap_extra = global_cap - 1;
+        loop {
+            let cur = ACTIVE_STAMP_WORKERS.load(Ordering::Relaxed);
+            if cur >= cap_extra { return (1, Self { reserved_extra: 0 }); }
+            let want = max_extra.min(cap_extra - cur);
+            if ACTIVE_STAMP_WORKERS
+                .compare_exchange_weak(cur, cur + want, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                return (1 + want, Self { reserved_extra: want });
+            }
+        }
+    }
+}
+
+impl Drop for WorkerBudgetGuard {
+    fn drop(&mut self) {
+        if self.reserved_extra > 0 {
+            ACTIVE_STAMP_WORKERS.fetch_sub(self.reserved_extra, Ordering::Release);
+        }
+    }
+}
+
 /// Run `worker` on `workers` threads until one returns a result, the job is
 /// cancelled or the deadline passes. Each worker gets the shared stop flag
 /// and a counter to add its rounds to.
@@ -454,6 +490,7 @@ where
         }
         jobs.insert(job_id.to_vec(), Arc::clone(&stop));
     }
+    let (workers, _budget) = WorkerBudgetGuard::acquire(workers, worker_count(true));
     let deadline = timeout.map(|t| Instant::now() + t);
     let rounds = AtomicU64::new(0);
 
