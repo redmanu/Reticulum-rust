@@ -1835,6 +1835,7 @@ impl Reticulum {
                     match crate::interfaces::udp_interface::UdpInterface::new(None, &config_map) {
                         Ok(mut interface) => {
                             Self::apply_interface_stub_to_base(&mut interface.base, mode, &stub_config);
+                            stub_config.online = Some(interface.base.online);
                             let interface = Arc::new(Mutex::new(interface));
                             let handler_iface = Arc::clone(&interface);
                             let name = handler_iface.lock().unwrap().base.name.clone().unwrap_or_default();
